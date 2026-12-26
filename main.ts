@@ -58,6 +58,7 @@ const MAX_WEIGHT = 0.24;        // just under the 2500 bps cap
 const PROBE_WEIGHT = 0.03;      // late trade-count insurance holding
 const PROBE_AFTER_BAR = 40;     // only probe if still short of trades this late
 const STOP_LOSS = 0.92;         // exit a position worth < 92% of its cost
+const MIN_SCORE = 0.005;        // momentum must clear 0.5% before it is worth fees + impact
 
 let hello: Hello | null = null;
 let warmup = 0;
@@ -109,7 +110,9 @@ function targetWeights(equity: bigint, tradableBar: number): Map<string, number>
     if (dd > 0.14) exposure *= 0.25;
     else if (dd > 0.08) exposure *= 0.5;
   }
-  const positive = exposure > 0 ? scored.filter((s) => s.score > 0).slice(0, TOP_N) : [];
+  // A barely-positive score is noise: a round trip costs roughly 30 bps in
+  // fees, slippage and pool impact, so require real momentum before buying.
+  const positive = exposure > 0 ? scored.filter((s) => s.score > MIN_SCORE).slice(0, TOP_N) : [];
   if (positive.length === 0) {
     // Trade-count insurance only: a window dead enough to keep this bot in
     // cash past bar 40 with fewer than 10 orders sent risks the 8-trade
