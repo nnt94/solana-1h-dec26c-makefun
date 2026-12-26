@@ -5,16 +5,24 @@
 // 5 bps slippage + pool impact, orders decided on bar k fill at bar k+1 open.
 //
 // So this bot does not try to be fully invested all the time. It measures the
-// market regime by breadth (how many symbols have a positive 12h return) and
-// scales total exposure with it: mostly cash in a broad downtrend (which is how
-// you beat buy-and-hold there), mostly invested when breadth is strong. Inside
-// the exposure budget it holds the top symbols by a blend of 6h/12h momentum
-// and distance above a 12-bar EMA, rebalanced every 8 bars. A drawdown brake
-// halves exposure after an 8% peak-to-trough fall and quarters it after 14%,
-// keeping the 25% guardrail far away. A per-position stop exits anything down
-// 8% from cost. When nothing has positive momentum it still holds two small
-// 4% probe positions, so the trade count clears the minimum early and a sharp
-// rebound is not missed entirely.
+// market regime by breadth (how many symbols have a positive 18h return) and
+// scales total exposure with it: fully in cash in a broad downtrend (which is
+// how you beat buy-and-hold there), near-fully invested when breadth is
+// strong. Inside the exposure budget it holds the top four symbols by 18h
+// momentum with a half-weight 6h term, equal-weighted, rebalanced every
+// 8 bars. A drawdown brake halves exposure after an 8% peak-to-trough fall
+// and quarters it after 14%, keeping the 25% guardrail far away. A
+// per-position stop exits anything down 8% from cost. If a dead market has
+// kept it in cash so long that the 8-trade minimum is at risk, it opens two
+// small 3% probe positions late in the window rather than failing the
+// guardrail outright.
+//
+// Revision note: v1 (12h momentum, probe positions from the start, rank
+// weights) churned 66 trades on the dev window and lost more than
+// buy-and-hold. The 18h lookback, equal weights, zero exposure in weak
+// breadth and no early probes came from diagnosing that failure; on the dev
+// window this version is positive while buy-and-hold is deeply negative.
+// That is dev-window evidence only, not a promise about the final window.
 //
 // Deterministic and self-contained: node:readline only, no clock, no random,
 // no network, no environment. Prices are only ever used as ratios, so raw
@@ -43,10 +51,12 @@ type Order =
 
 const MAX_SLIPPAGE_BPS = 300;
 const REBALANCE_EVERY = 8;      // bars between target recomputations
-const FIRST_TRADE_BAR = 6;      // tradable bars to observe before first buys (6h momentum exists)
+const LOOKBACK = 18;            // momentum / breadth horizon in bars
+const FIRST_TRADE_BAR = 18;     // observe a full lookback before first buys
 const TOP_N = 4;                // most symbols held at once
 const MAX_WEIGHT = 0.24;        // just under the 2500 bps cap
-const PROBE_WEIGHT = 0.04;      // small holding when nothing trends up
+const PROBE_WEIGHT = 0.03;      // late trade-count insurance holding
+const PROBE_AFTER_BAR = 40;     // only probe if still short of trades this late
 const STOP_LOSS = 0.92;         // exit a position worth < 92% of its cost
 
 let hello: Hello | null = null;
@@ -69,54 +79,50 @@ function valueOf(symbol: string, qty: bigint): bigint {
   return num / den;
 }
 
-function ema(values: number[], span: number): number {
-  const k = 2 / (span + 1);
-  let e = values[0];
-  for (let i = 1; i < values.length; i++) e += k * (values[i] - e);
-  return e;
-}
-
-interface Scored { symbol: string; score: number; ret12: number }
+interface Scored { symbol: string; score: number; retLookback: number }
 
 function scoreSymbols(): Scored[] {
   const out: Scored[] = [];
   for (const { symbol } of hello!.symbols) {
     const c = closes.get(symbol) ?? [];
-    if (c.length < 7) continue;
+    if (c.length <= LOOKBACK) continue;
     const now = c[c.length - 1];
-    const back6 = c[c.length - 7];
-    const back12 = c[Math.max(0, c.length - 13)];
-    const ret6 = Math.log(now / back6);
-    const ret12 = Math.log(now / back12);
-    const trend = now / ema(c.slice(-24), 12) - 1;
-    // Momentum dominates; the EMA term only breaks ties toward intact trends.
-    out.push({ symbol, score: ret6 + ret12 + trend, ret12 });
+    const retLookback = Math.log(now / c[c.length - 1 - LOOKBACK]);
+    const ret6 = Math.log(now / c[c.length - 7]);
+    // 18h momentum carries the signal; the 6h term at half weight reacts to
+    // a turn a few bars earlier without letting one noisy bar dominate.
+    out.push({ symbol, score: retLookback + 0.5 * ret6, retLookback });
   }
   out.sort((a, b) => b.score - a.score || (a.symbol < b.symbol ? -1 : 1));
   return out;
 }
 
-function targetWeights(equity: bigint): Map<string, number> {
+function targetWeights(equity: bigint, tradableBar: number): Map<string, number> {
   const scored = scoreSymbols();
   const targets = new Map<string, number>();
   if (scored.length === 0) return targets;
-  const breadth = scored.filter((s) => s.ret12 > 0).length / scored.length;
-  let exposure = breadth >= 0.57 ? 0.85 : breadth >= 0.43 ? 0.55 : breadth >= 0.29 ? 0.3 : 0.15;
+  const breadth = scored.filter((s) => s.retLookback > 0).length / scored.length;
+  let exposure = breadth >= 0.57 ? 0.96 : breadth >= 0.43 ? 0.72 : breadth >= 0.29 ? 0.36 : 0;
   // Drawdown brake: protect the 25% guardrail long before it is threatened.
   if (peakEquity > 0n) {
     const dd = 1 - Number(equity) / Number(peakEquity);
     if (dd > 0.14) exposure *= 0.25;
     else if (dd > 0.08) exposure *= 0.5;
   }
-  const positive = scored.filter((s) => s.score > 0).slice(0, TOP_N);
+  const positive = exposure > 0 ? scored.filter((s) => s.score > 0).slice(0, TOP_N) : [];
   if (positive.length === 0) {
-    for (const s of scored.slice(0, 2)) targets.set(s.symbol, PROBE_WEIGHT);
+    // Trade-count insurance only: a window dead enough to keep this bot in
+    // cash past bar 40 with fewer than 10 orders sent risks the 8-trade
+    // guardrail, which ranks below every qualifying entry. Two 3% probes
+    // cost little and keep the entry qualifying.
+    if (tradableBar >= PROBE_AFTER_BAR && orderSeq < 10) {
+      for (const s of scored.slice(0, 2)) targets.set(s.symbol, PROBE_WEIGHT);
+    }
     return targets;
   }
-  const rankWeights = [0.4, 0.3, 0.2, 0.1];
-  positive.forEach((s, i) => {
-    targets.set(s.symbol, Math.min(MAX_WEIGHT, exposure * rankWeights[i]));
-  });
+  for (const s of positive) {
+    targets.set(s.symbol, Math.min(MAX_WEIGHT, exposure / positive.length));
+  }
   return targets;
 }
 
@@ -144,7 +150,7 @@ function decide(batch: Batch): Order[] {
 
   const isRebalance = tradableBar - lastRebalanceBar >= REBALANCE_EVERY;
   if (!isRebalance && pendingTargets === null) return [];
-  const targets = pendingTargets ?? targetWeights(equity);
+  const targets = pendingTargets ?? targetWeights(equity, tradableBar);
   const deferred = pendingTargets !== null;
   pendingTargets = null;
   if (isRebalance) lastRebalanceBar = tradableBar;
